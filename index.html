@@ -1,0 +1,372 @@
+const express = require('express');
+const sqlite3 = require('sqlite3').verbose();
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const cookieParser = require('cookie-parser');
+const path = require('path');
+
+const app = express();
+const PORT = 3000;
+const JWT_SECRET = 'chocolate_secret_key_123';
+
+// Middleware
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+app.use(cookieParser());
+
+// Database Setup
+const db = new sqlite3.Database(':memory:', (err) => {
+    if (err) console.error(err.message);
+    console.log('Connected to the in-memory SQLite database.');
+});
+
+// Create tables and seed data
+db.serialize(() => {
+    db.run(`CREATE TABLE users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE,
+        password TEXT
+    )`);
+
+    db.run(`CREATE TABLE chocolates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT,
+        description TEXT,
+        price REAL,
+        stock INTEGER
+    )`);
+
+    db.run(`CREATE TABLE orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        chocolate_id INTEGER,
+        quantity INTEGER,
+        status TEXT,
+        FOREIGN KEY(user_id) REFERENCES users(id),
+        FOREIGN KEY(chocolate_id) REFERENCES chocolates(id)
+    )`);
+
+    // Seed chocolates
+    const stmt = db.prepare("INSERT INTO chocolates (name, description, price, stock) VALUES (?, ?, ?, ?)");
+    stmt.run("Dark Truffle", "70% rich dark chocolate with a creamy ganache center.", 4.99, 50);
+    stmt.run("Sea Salt Caramel", "Smooth milk chocolate filled with gooey salted caramel.", 3.99, 40);
+    stmt.run("Hazelnut Crunch", "White chocolate loaded with roasted hazelnut pieces.", 4.50, 0); // Out of stock example
+    stmt.finalize();
+});
+
+// Authentication Middleware
+const authenticateToken = (req, res, next) => {
+    const token = req.cookies.token;
+    if (!token) return res.status(401).json({ error: 'Access denied. Please log in.' });
+    try {
+        const verified = jwt.verify(token, JWT_SECRET);
+        req.user = verified;
+        next();
+    } catch (err) {
+        res.status(400).json({ error: 'Invalid token' });
+    }
+};
+
+// --- API ROUTES ---
+
+// Register
+app.post('/api/register', async (req, res) => {
+    const { username, password } = req.body;
+    if (!username || !password) return res.status(400).json({ error: 'Missing fields' });
+    const hashedPassword = await bcrypt.hash(password, 10);
+    
+    db.run(`INSERT INTO users (username, password) VALUES (?, ?)`, [username, hashedPassword], function(err) {
+        if (err) return res.status(400).json({ error: 'Username already exists' });
+        res.json({ success: true, message: 'Registration successful!' });
+    });
+});
+
+// Login
+app.post('/api/login', (req, res) => {
+    const { username, password } = req.body;
+    db.get(`SELECT * FROM users WHERE username = ?`, [username], async (err, user) => {
+        if (err || !user) return res.status(400).json({ error: 'User not found' });
+        const validPass = await bcrypt.compare(password, user.password);
+        if (!validPass) return res.status(400).json({ error: 'Invalid password' });
+
+        const token = jwt.sign({ id: user.id, username: user.username }, JWT_SECRET);
+        res.cookie('token', token, { httpOnly: true });
+        res.json({ success: true, username: user.username });
+    });
+});
+
+// Logout
+app.post('/api/logout', (req, res) => {
+    res.clearCookie('token');
+    res.json({ success: true });
+});
+
+// Get Check Auth Status
+app.get('/api/auth-status', (req, res) => {
+    const token = req.cookies.token;
+    if (!token) return res.json({ loggedIn: false });
+    try {
+        const verified = jwt.verify(token, JWT_SECRET);
+        res.json({ loggedIn: true, username: verified.username });
+    } catch {
+        res.json({ loggedIn: false });
+    }
+});
+
+// Get Chocolates Inventory
+app.get('/api/chocolates', (req, res) => {
+    db.all(`SELECT * FROM chocolates`, [], (err, rows) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json(rows);
+    });
+});
+
+// Place Order
+app.post('/api/orders', authenticateToken, (req, res) => {
+    const { chocolateId, quantity } = req.body;
+    
+    db.get(`SELECT stock FROM chocolates WHERE id = ?`, [chocolateId], (err, row) => {
+        if (!row || row.stock < quantity) {
+            return res.status(400).json({ error: 'Not enough stock available' });
+        }
+        
+        db.serialize(() => {
+            db.run(`UPDATE chocolates SET stock = stock - ? WHERE id = ?`, [quantity, chocolateId]);
+            db.run(`INSERT INTO orders (user_id, chocolate_id, quantity, status) VALUES (?, ?, ?, ?)`, 
+                [req.user.id, chocolateId, quantity, 'Processing'], function(err) {
+                    if (err) return res.status(500).json({ error: err.message });
+                    res.json({ success: true, orderId: this.lastID });
+                }
+            );
+        });
+    });
+});
+
+// Track Orders
+app.get('/api/orders', authenticateToken, (req, res) => {
+    db.all(`SELECT orders.id, chocolates.name, orders.quantity, orders.status 
+            FROM orders 
+            JOIN chocolates ON orders.chocolate_id = chocolates.id 
+            WHERE orders.user_id = ?`, [req.user.id], (err, rows) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json(rows);
+    });
+});
+
+// Serve Frontend View
+app.get('*', (req, res) => {
+    res.send(`
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>ChocoDelight - Artisanal Chocolates</title>
+        <style>
+            :root { --primary: #4a2c2a; --secondary: #d4a373; --bg: #fefae0; --dark: #281514; }
+            * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Arial, sans-serif; }
+            body { background-color: var(--bg); color: var(--dark); line-height: 1.6; }
+            header { background: var(--primary); color: white; padding: 1rem 2rem; display: flex; justify-content: space-between; align-items: center; }
+            nav a, nav span { color: white; margin-left: 15px; text-decoration: none; cursor: pointer; font-weight: bold; }
+            .container { max-width: 1000px; margin: 2rem auto; padding: 0 1rem; }
+            .hero { text-align: center; padding: 3rem 1rem; background: #faedcd; border-radius: 8px; margin-bottom: 2rem; }
+            .hero h1 { color: var(--primary); margin-bottom: 0.5rem; }
+            .section { display: none; background: white; padding: 2rem; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.05); margin-bottom: 2rem; }
+            .section.active { display: block; }
+            h2 { color: var(--primary); margin-bottom: 1rem; border-bottom: 2px solid var(--secondary); padding-bottom: 0.5rem; }
+            .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 1.5rem; }
+            .card { border: 1px solid #e0e0e0; padding: 1.5rem; border-radius: 8px; background: #fff; position: relative; }
+            .badge { position: absolute; top: 10px; right: 10px; padding: 0.2rem 0.5rem; font-size: 0.8rem; border-radius: 4px; color: white; }
+            .instock { background: #2a9d8f; }
+            .outofstock { background: #e63946; }
+            input, button { width: 100%; padding: 0.7rem; margin: 0.5rem 0; border: 1px solid #ccc; border-radius: 4px; font-size: 1rem; }
+            button { background: var(--primary); color: white; border: none; font-weight: bold; cursor: pointer; transition: 0.2s; }
+            button:hover { background: var(--dark); }
+            button:disabled { background: #ccc; cursor: not-allowed; }
+            .order-row { display: flex; justify-content: space-between; padding: 1rem 0; border-bottom: 1px solid #eee; }
+            .status { font-weight: bold; color: var(--secondary); }
+        </style>
+    </head>
+    <body>
+
+        <header>
+            <h2 style="color: white; border: none; margin: 0;">🍫 ChocoDelight</h2>
+            <nav id="nav-menu">
+                <a onclick="showSection('about')">About Us</a>
+                <a onclick="showSection('shop')">Shop</a>
+                <span id="auth-links"></span>
+            </nav>
+        </header>
+
+        <div class="container">
+            <div id="about" class="section active">
+                <div class="hero">
+                    <h1>Crafting Joy Since 2015</h1>
+                    <p>At ChocoDelight, we source the finest single-origin cacao beans to create luxurious, handcrafted chocolates that tell a story in every single bite.</p>
+                </div>
+                <h2>Our Mission</h2>
+                <p>We are dedicated to sustainable sourcing, ethical farming relationships, and pure ingredients. No artificial preservatives, just premium, delicious artistry delivered straight to your door.</p>
+            </div>
+
+            <div id="shop" class="section">
+                <h2>Our Chocolate Collection</h2>
+                <div id="chocolate-grid" class="grid"></div>
+            </div>
+
+            <div id="tracking" class="section">
+                <h2>Track Your Orders</h2>
+                <div id="orders-list"></div>
+            </div>
+
+            <div id="auth" class="section">
+                <h2 id="auth-title">Login</h2>
+                <form id="auth-form" onsubmit="handleAuth(event)">
+                    <input type="text" id="username" placeholder="Username" required>
+                    <input type="password" id="password" placeholder="Password" required>
+                    <button type="submit" id="auth-btn">Log In</button>
+                </form>
+                <p style="margin-top: 1rem; text-align: center;">
+                    <a id="toggle-auth" onclick="toggleAuthMode()" style="color: var(--secondary); cursor: pointer; font-weight: bold;">Don't have an account? Register here.</a>
+                </p>
+            </div>
+        </div>
+
+        <script>
+            let isLoginMode = true;
+            let currentUser = null;
+
+            async function checkAuth() {
+                const res = await fetch('/api/auth-status');
+                const data = await res.getJson ? await res.json() : await res.json();
+                const authLinks = document.getElementById('auth-links');
+                
+                if (data.loggedIn) {
+                    currentUser = data.username;
+                    authLinks.innerHTML = \`
+                        <a onclick="showSection('tracking')">Track Orders</a>
+                        <span style="color: var(--secondary)">👤 \${data.username}</span>
+                        <a onclick="logout()">Logout</a>
+                    \`;
+                } else {
+                    currentUser = null;
+                    authLinks.innerHTML = \`<a onclick="showSection('auth')">Login / Register</a>\`;
+                }
+                loadChocolates();
+            }
+
+            function showSection(sectionId) {
+                document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
+                document.getElementById(sectionId).classList.add('active');
+                if (sectionId === 'tracking') loadOrders();
+            }
+
+            function toggleAuthMode() {
+                isLoginMode = !isLoginMode;
+                document.getElementById('auth-title').innerText = isLoginMode ? 'Login' : 'Register';
+                document.getElementById('auth-btn').innerText = isLoginMode ? 'Log In' : 'Sign Up';
+                document.getElementById('toggle-auth').innerText = isLoginMode ? "Don't have an account? Register here." : "Already have an account? Login here.";
+            }
+
+            async function handleAuth(e) {
+                e.preventDefault();
+                const username = document.getElementById('username').value;
+                const password = document.getElementById('password').value;
+                const url = isLoginMode ? '/api/login' : '/api/register';
+
+                const res = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ username, password })
+                });
+                const data = await res.json();
+
+                if (data.error) {
+                    alert(data.error);
+                } else {
+                    alert(isLoginMode ? 'Logged in successfully!' : 'Registration successful! You can now log in.');
+                    if (!isLoginMode) toggleAuthMode();
+                    await checkAuth();
+                    showSection('shop');
+                }
+            }
+
+            async function logout() {
+                await fetch('/api/logout', { method: 'POST' });
+                await checkAuth();
+                showSection('about');
+            }
+
+            async function loadChocolates() {
+                const res = await fetch('/api/chocolates');
+                const chocolates = await res.json();
+                const grid = document.getElementById('chocolate-grid');
+                
+                grid.innerHTML = chocolates.map(choc => {
+                    const inStock = choc.stock > 0;
+                    return \`
+                        <div class="card">
+                            <span class="badge \${inStock ? 'instock' : 'outofstock'}">\${inStock ? 'Available' : 'Out of Stock'}</span>
+                            <h3 style="color: var(--primary);">\${choc.name}</h3>
+                            <p style="margin: 0.5rem 0; font-size: 0.9rem; min-height: 40px;">\${choc.description}</p>
+                            <p style="font-weight: bold; font-size: 1.2rem; color: var(--dark);">\$\${choc.price.toFixed(2)}</p>
+                            <p style="font-size: 0.8rem; margin-bottom: 1rem; color: #666;">Stock: \${choc.stock} left</p>
+                            <button \${!inStock ? 'disabled' : ''} onclick="placeOrder(\${choc.id})">
+                                \${currentUser ? 'Order Now' : 'Log in to Order'}
+                            </button>
+                        </div>
+                    \`;
+                }).join('');
+            }
+
+            async function placeOrder(chocolateId) {
+                if (!currentUser) {
+                    alert('Please log in to purchase.');
+                    showSection('auth');
+                    return;
+                }
+                const res = await fetch('/api/orders', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ chocolateId, quantity: 1 })
+                });
+                const data = await res.json();
+                if (data.error) {
+                    alert(data.error);
+                } else {
+                    alert('Order placed successfully! Order ID: ' + data.orderId);
+                    loadChocolates();
+                }
+            }
+
+            async function loadOrders() {
+                if (!currentUser) return;
+                const res = await fetch('/api/orders');
+                const orders = await res.json();
+                const list = document.getElementById('orders-list');
+                
+                if (orders.length === 0) {
+                    list.innerHTML = '<p>You haven\\'t placed any orders yet.</p>';
+                    return;
+                }
+                
+                list.innerHTML = orders.map(o => \`
+                    <div class="order-row">
+                        <div>
+                            <strong>Order #\${o.id}</strong> - \${o.name} (Qty: \${o.quantity})
+                        </div>
+                        <div class="status">⚡ \${o.status}</div>
+                    </div>
+                \`).join('');
+            }
+
+            // Initialization
+            checkAuth();
+        </script>
+    </body>
+    </html>
+    `);
+});
+
+app.listen(PORT, () => {
+    console.log(`Server is running smoothly on http://localhost:\${PORT}`);
+});
